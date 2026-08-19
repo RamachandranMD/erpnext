@@ -1333,6 +1333,86 @@ class TestLandedCostVoucher(ERPNextTestSuite):
 
 			self.assertFalse(gl_entries)
 
+	def test_landed_cost_voucher_does_not_change_qty_across_stock_reco(self):
+		"""A Landed Cost Voucher may change cost, never quantity.
+
+		It re-prices a receipt by booking it out (docstatus 2) and straight back in
+		(docstatus 1).  ``get_sl_entries`` copies the row's flat ``batch_no`` onto the
+		ledger entry only on the way out, and ``get_next_stock_reco`` only applies its
+		batch filter when that column is set.  A Stock Reconciliation ledger entry never
+		carries a ``batch_no``, so the outgoing leg's filter matches no reconciliation and
+		crosses it while the incoming leg is stopped by it - leaving every balance after
+		the reconciliation short by the receipt quantity, once per voucher.
+		"""
+		from erpnext.stock.doctype.item.test_item import make_item
+		from erpnext.stock.doctype.stock_reconciliation.test_stock_reconciliation import (
+			create_stock_reconciliation,
+		)
+
+		company = "_Test Company with perpetual inventory"
+		warehouse = "Stores - TCP1"
+
+		item = make_item(
+			properties={"has_batch_no": 1, "create_new_batch": 1, "batch_number_series": "LCVRECO-.####"}
+		).name
+		first_batch = frappe.get_doc({"doctype": "Batch", "item": item}).insert().name
+		second_batch = frappe.get_doc({"doctype": "Batch", "item": item}).insert().name
+
+		# Assert what the voucher itself leaves behind rather than what a later repost
+		# cleans up - the repost is only queued, and a queued repost is not a correct ledger.
+		frappe.flags.dont_execute_stock_reposts = True
+		self.addCleanup(frappe.flags.pop, "dont_execute_stock_reposts", None)
+
+		receipt = make_purchase_receipt(
+			company=company,
+			warehouse=warehouse,
+			item_code=item,
+			qty=100,
+			rate=10,
+			use_serial_batch_fields=1,
+			batch_no=first_batch,
+			posting_date=add_days(today(), -30),
+		)
+		make_purchase_receipt(
+			company=company,
+			warehouse=warehouse,
+			item_code=item,
+			qty=60,
+			rate=10,
+			use_serial_batch_fields=1,
+			batch_no=second_batch,
+			posting_date=add_days(today(), -28),
+		)
+		# A count of an unrelated batch, sitting between the receipt and the voucher.
+		create_stock_reconciliation(
+			company=company,
+			warehouse=warehouse,
+			item_code=item,
+			qty=55,
+			rate=10,
+			use_serial_batch_fields=1,
+			batch_no=second_batch,
+			posting_date=add_days(today(), -20),
+		)
+
+		def closing_balance():
+			return frappe.get_all(
+				"Stock Ledger Entry",
+				filters={"item_code": item, "warehouse": warehouse, "is_cancelled": 0},
+				fields=["qty_after_transaction"],
+				order_by="posting_datetime desc, creation desc",
+				limit=1,
+			)[0].qty_after_transaction
+
+		balance_before = closing_balance()
+		create_landed_cost_voucher("Purchase Receipt", receipt.name, company)
+
+		self.assertEqual(
+			closing_balance(),
+			balance_before,
+			"Landed Cost Voucher changed the stock quantity across a Stock Reconciliation",
+		)
+
 
 def make_landed_cost_voucher(**args):
 	args = frappe._dict(args)
